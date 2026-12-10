@@ -65,6 +65,7 @@ void ts::SignalizationDemux::reset()
     _filtered_srv_names.clear();
     _last_pat.invalidate();
     _last_pat_handled = false;
+    _pat_reset_pending = false;
     _last_nit.invalidate();
     _last_nit_handled = false;
     _ts_id = INVALID_TS_ID;
@@ -118,6 +119,14 @@ void ts::SignalizationDemux::feedPacket(const TSPacket& pkt)
 
     // Feed to table demux to collect signalization.
     _demux.feedPacket(pkt);
+
+    // A PAT section with another transport_stream_id was received but the PAT was not notified because the
+    // section demux has already seen that version of the PAT, typically when switching back to a previous TS.
+    // Reset the PAT PID so that the next occurrence of the PAT is notified as a new table.
+    if (_pat_reset_pending) {
+        _pat_reset_pending = false;
+        _demux.resetPID(PID_PAT);
+    }
 }
 
 
@@ -638,6 +647,7 @@ void ts::SignalizationDemux::handleTable(SectionDemux&, const BinaryTable& table
         case TID_PAT: {
             const PAT pat(_duck, table);
             if (pat.isValid() && pid == PID_PAT) {
+                _pat_reset_pending = false;
                 handlePAT(pat, pid);
             }
             break;
@@ -775,6 +785,12 @@ void ts::SignalizationDemux::handleTable(SectionDemux&, const BinaryTable& table
 
 void ts::SignalizationDemux::handleSection(SectionDemux&, const Section& section)
 {
+    // Detect a PAT for another TS. If the PAT is not notified as a table, the PAT PID will be reset.
+    // If the PAT is notified as a new table, the flag is cleared in handleTable().
+    if (section.tableId() == TID_PAT && section.sourcePID() == PID_PAT && _last_pat.isValid() && section.tableIdExtension() != _last_pat.ts_id) {
+        _pat_reset_pending = true;
+    }
+
     // We use the section handler for ATSC System Time Table (STT) only.
     // This table violates the common usage rules of MPEG sections, see file tsSTT.h.
     if (section.tableId() == TID_STT && section.sourcePID() == PID_PSIP) {

@@ -12,6 +12,7 @@
 
 #include "tsSectionDemux.h"
 #include "tsStandaloneTableDemux.h"
+#include "tsSignalizationDemux.h"
 #include "tsOneShotPacketizer.h"
 #include "tsDuckContext.h"
 #include "tsTSPacket.h"
@@ -66,6 +67,7 @@ class DemuxTest: public tsunit::Test
     TSUNIT_DECLARE_TEST(TDT);
     TSUNIT_DECLARE_TEST(TOT);
     TSUNIT_DECLARE_TEST(HEVC);
+    TSUNIT_DECLARE_TEST(SignalizationTSIdChange);
 
 private:
     // Compare a table with the list of reference sections
@@ -433,4 +435,48 @@ TSUNIT_DEFINE_TEST(TOT)
 TSUNIT_DEFINE_TEST(HEVC)
 {
     TEST_TABLE("PMT with HEVC descriptor", pmt_hevc);
+}
+
+
+//----------------------------------------------------------------------------
+// Test case: SignalizationDemux and transport_stream_id change in the PAT.
+//----------------------------------------------------------------------------
+
+namespace {
+    // Feed 'count' identical PAT's with the specified TS id.
+    void FeedSignalizationPAT(ts::DuckContext& duck, ts::SignalizationDemux& demux, uint8_t& cc, uint16_t ts_id, size_t count)
+    {
+        ts::PAT pat(0, true, ts_id);
+        pat.pmts[1] = 0x100;
+        ts::OneShotPacketizer pzer(duck, ts::PID_PAT);
+        pzer.addTable(duck, pat);
+        ts::TSPacketVector packets;
+        pzer.getPackets(packets);
+
+        for (size_t i = 0; i < count; ++i) {
+            for (auto& pkt : packets) {
+                pkt.setCC(cc);
+                cc = (cc + 1) & ts::CC_MASK;
+                demux.feedPacket(pkt);
+            }
+        }
+    }
+}
+
+TSUNIT_DEFINE_TEST(SignalizationTSIdChange)
+{
+    // Same version of the PAT for two TS id's: 1, 2, then back to 1.
+    // The TS id must follow the PAT, even when switching back to an already seen PAT.
+    ts::DuckContext duck;
+    ts::SignalizationDemux demux(duck, nullptr, {ts::TID_PAT});
+    uint8_t cc = 0;
+
+    FeedSignalizationPAT(duck, demux, cc, 1, 5);
+    TSUNIT_EQUAL(1, demux.transportStreamId());
+
+    FeedSignalizationPAT(duck, demux, cc, 2, 5);
+    TSUNIT_EQUAL(2, demux.transportStreamId());
+
+    FeedSignalizationPAT(duck, demux, cc, 1, 5);
+    TSUNIT_EQUAL(1, demux.transportStreamId());
 }
