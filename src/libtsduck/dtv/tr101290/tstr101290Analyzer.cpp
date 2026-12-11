@@ -55,6 +55,8 @@ void ts::tr101290::Analyzer::reset()
 {
     _bad_sync_count = 0;
     _current_timestamp = _last_timestamp = _last_nit_timestamp = PCR(-1);
+    _ts_id = INVALID_TS_ID;
+    _pat_reset_pending = false;
     _counters.clear();
     _counters_by_pid.clear();
     _demux.reset();
@@ -228,6 +230,14 @@ void ts::tr101290::Analyzer::feedPacket(const PCR& timestamp, const TSPacket& pk
     // Check PSI/SI validity.
     _demux.feedPacket(pkt);
 
+    // A PAT section with another transport_stream_id was received but the PAT was not notified because the
+    // section demux has already seen that version of the PAT, typically when switching back to a previous TS.
+    // Reset the PAT PID so that the next occurrence of the PAT is notified as a new table.
+    if (_pat_reset_pending) {
+        _pat_reset_pending = false;
+        _demux.resetPID(PID_PAT);
+    }
+
     // Non-standard packet counter.
     _counters[packet_count]++;
     if (_collect_by_pid) {
@@ -253,6 +263,7 @@ void ts::tr101290::Analyzer::handleTable(SectionDemux& demux, const BinaryTable&
             if (pid == PID_PAT) {
                 const PAT pat(_duck, table);
                 if (pat.isValid()) {
+                    _pat_reset_pending = false;
                     handlePAT(pat, pid);
                 }
                 else {
@@ -313,6 +324,7 @@ void ts::tr101290::Analyzer::handlePAT(const PAT& pat, PID pid)
 
     // Remove all references to undefined services in all PID's.
     for (auto& it1 : _pids) {
+        const bool referenced = !it1.second.services.empty();
         for (auto it2 = it1.second.services.begin(); it2 != it1.second.services.end(); ) {
             if (services.contains(*it2)) {
                 it2++;
@@ -320,6 +332,25 @@ void ts::tr101290::Analyzer::handlePAT(const PAT& pat, PID pid)
             else {
                 it2 = it1.second.services.erase(it2);
             }
+        }
+        if (it1.second.services.empty()) {
+            // No longer referenced, no longer subject to PID_error check.
+            it1.second.user_pid = false;
+            if (referenced && it1.second.is_pmt) {
+                // PMT PID of a removed service. If the service comes back later with the same
+                // PMT version, the PMT must be notified again to reference its components.
+                _demux.resetPID(it1.first);
+            }
+        }
+    }
+
+    // Forget the PMT of services which are no longer in the PAT, they are no longer expected.
+    for (auto it = _xtids.begin(); it != _xtids.end(); ) {
+        if (it->first.tid() == TID_PMT && !services.contains(it->first.tidExt())) {
+            it = _xtids.erase(it);
+        }
+        else {
+            ++it;
         }
     }
 }
@@ -363,13 +394,31 @@ void ts::tr101290::Analyzer::handlePMT(const PMT& pmt, PID pid)
 
     // Declare all components of the service.
     searchECMPIDs(pmt.descs, pmt.service_id);
+    std::set<PID> components;
     for (const auto& it : pmt.streams) {
         auto& ctx(_pids[it.first]);
         ctx.type = it.second.getClass(_duck);
         ctx.services.insert(pmt.service_id);
         searchECMPIDs(it.second.descs, pmt.service_id);
         // PID_error check currently applies to video and audio PID's only.
-        ctx.user_pid = ctx.user_pid || ctx.type == PIDClass::VIDEO || ctx.type == PIDClass::AUDIO;
+        if (!ctx.user_pid && (ctx.type == PIDClass::VIDEO || ctx.type == PIDClass::AUDIO)) {
+            ctx.user_pid = true;
+            // The PID is expected from now on. If it was previously present but unreferenced
+            // (eg. service temporarily removed), the time without reference is not an error.
+            if (ctx.last_timestamp >= PCR::zero()) {
+                ctx.last_timestamp = _current_timestamp;
+            }
+        }
+        components.insert(it.first);
+    }
+
+    // Components which are no longer in the PMT are no longer referenced by this service.
+    // When they are no longer referenced by any service, they are no longer subject to PID_error check.
+    for (auto& it : _pids) {
+        auto& ctx(it.second);
+        if (ctx.user_pid && it.first != pmt.pcr_pid && !components.contains(it.first) && ctx.services.erase(pmt.service_id) > 0 && ctx.services.empty()) {
+            ctx.user_pid = false;
+        }
     }
 }
 
@@ -456,6 +505,38 @@ void ts::tr101290::Analyzer::handleSection(SectionDemux& demux, const Section& s
 
     // Section rules by table id.
     if (tid == TID_PAT) {
+        if (pid == PID_PAT && section.tableIdExtension() != _ts_id) {
+            // New transport_stream_id: the PAT and SDT Actual of the previous TS are no longer expected.
+            // Forget them, otherwise they would raise repetition errors forever. TR 101 290 checks the
+            // repetition of these tables on their PID, regardless of the TS id. Therefore, the tables
+            // of the new TS id inherit the last timestamps of the previous ones, so that a gap across
+            // the change is still detected.
+            // If the PAT of the new TS id is not notified as a table, the PAT PID will be reset.
+            _pat_reset_pending = _ts_id != INVALID_TS_ID;
+            _ts_id = section.tableIdExtension();
+            PCR last_pat = PCR(-1);
+            PCR last_sdt = PCR(-1);
+            for (auto it = _xtids.begin(); it != _xtids.end(); ) {
+                const TID old_tid = it->first.tid();
+                if ((old_tid == TID_PAT || old_tid == TID_SDT_ACT) && it->first.tidExt() != _ts_id) {
+                    PCR& last(old_tid == TID_PAT ? last_pat : last_sdt);
+                    last = std::max(last, it->second.last_timestamp);
+                    it = _xtids.erase(it);
+                }
+                else {
+                    ++it;
+                }
+            }
+            if (last_pat >= PCR::zero()) {
+                auto& pat_ctx(_xtids[XTID(TID_PAT, _ts_id)]);
+                pat_ctx.last_timestamp = std::max(pat_ctx.last_timestamp, last_pat);
+            }
+            if (last_sdt >= PCR::zero()) {
+                auto& sdt_ctx(_xtids[XTID(TID_SDT_ACT, _ts_id)]);
+                sdt_ctx.last_pid = PID_SDT;
+                sdt_ctx.last_timestamp = std::max(sdt_ctx.last_timestamp, last_sdt);
+            }
+        }
         auto& ctx(_xtids[section.xtid()]);
         ctx.last_pid = pid;
         if (pid != PID_PAT) {
@@ -775,12 +856,14 @@ void ts::tr101290::Analyzer::getCountersImpl(Counters& global, CountersByPID& by
         global[Unreferenced_PID] = 0;
         for (const auto& it : _pids) {
             // Check if PID is unreferenced and present for more than the max time.
+            // A PID which is no longer received is no longer present and cannot be unreferenced.
             if (it.first > PID_DVB_LAST &&
                 it.first < PID_NULL &&
                 it.second.type != PIDClass::EMM &&
                 it.second.services.empty() &&
                 it.second.first_timestamp >= PCR::zero() &&
-                (_last_timestamp - it.second.first_timestamp) > _max_pid_reference_interval)
+                (_last_timestamp - it.second.first_timestamp) > _max_pid_reference_interval &&
+                (_last_timestamp - it.second.last_timestamp) <= _max_pid_interval)
             {
                 // [[3.4]] Unreferenced_PID: PID (other than PAT, CAT, CAT_PIDs, PMT_PIDs, NIT_PID, SDT_PID, TDT_PID, EIT_PID, RST_PID, reserved_for_future_use PIDs, or PIDs user defined as private data streams) not referred to by a PMT within 0,5 s.
                 addError(global, by_pid, u"3.4", Unreferenced_PID, it.first);

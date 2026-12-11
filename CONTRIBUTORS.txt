@@ -32,6 +32,7 @@ Aaron Levinson
 Steve Lhomme
 Sergey Lobanov
 Christophe Massiot
+Werner Michels
 Athanasios Oikonomou
 Masayuki Nagamachi
 Frédéric Peignot

@@ -182,6 +182,8 @@ namespace ts::tr101290 {
         PCR                    _last_timestamp = PCR(-1);      // Timestamp of last packet, negative means none.
         PCR                    _current_timestamp = PCR(-1);   // Timestamp of current packet, negative means none.
         PCR                    _last_nit_timestamp = PCR(-1);  // Timestamp of last NIT section in NIT PID, regardless of network_id.
+        uint16_t               _ts_id = INVALID_TS_ID;         // Transport stream id from last PAT section.
+        bool                   _pat_reset_pending = false;     // Reset PAT PID after a PAT for another TS was not notified.
         bool                   _collect_by_pid = false;        // Collect detailed counters per PID.
         Counters                        _counters {};          // Global error counters.
         std::array<bool, COUNTER_COUNT> _counters_flags {};    // Mark which errors were detected in a packet, reset at each packet.

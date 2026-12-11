@@ -67,6 +67,14 @@ VERSION 3.46-4987 (December 2026)
   * Fixed issue #1749:  A regression  was  introduced  in  v3.45  in TR 101 290
     analysis: consecutive PCR in range -100 .. -1 were no longer detected as an
     error.
+  * TR  101  290 analysis: tables and PID's which were no longer present in the
+    stream  were  still  expected and raised errors after each report, forever:
+    PAT   and   SDT   Actual   of   the  previous  TS  id  after  a  change  of
+    transport_stream_id,  PMT  of  services  which  were  removed from the PAT,
+    PID_error  on  components  which were removed from a PMT. A PID which is no
+    longer  received  is  no  longer  reported  as  Unreferenced_PID.  In class
+    SignalizationDemux  and  plugin  "influx",  the  TS id was not updated when
+    switching back to a previous TS id with the same PAT version.
   * Fixed issue #1772:  The  plugin "influx" hung the complete "tsp" chain when
     an early error in another plugin (e.g. non-existent input file) requested a
     global shutdown before starting the packet processing.

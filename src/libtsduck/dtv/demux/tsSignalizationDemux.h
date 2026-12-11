@@ -687,6 +687,7 @@ namespace ts {
         std::set<UString>              _filtered_srv_names {};     // Set of services which are filtered by name.
         PAT                            _last_pat {};               // Last received PAT.
         bool                           _last_pat_handled = false;  // Last received PAT was handled by application.
+        bool                           _pat_reset_pending = false; // Reset PAT PID after a PAT for another TS was not notified.
         NIT                            _last_nit {};               // Last received NIT.
         bool                           _last_nit_handled = false;  // Last received NIT was handled by application.
         uint16_t                       _ts_id = INVALID_TS_ID;     // Transport stream id.
